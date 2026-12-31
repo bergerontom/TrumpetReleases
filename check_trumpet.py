@@ -6,6 +6,7 @@ import smtplib
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
