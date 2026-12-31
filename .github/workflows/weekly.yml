@@ -2,11 +2,11 @@ name: Check New Trumpet Releases
 
 on:
   schedule:
-    - cron: '0 14 * * 5'   # Every Friday at 14:00 UTC (9:00 AM EST / 10:00 AM EDT)
+    - cron: '0 14 * * 0'   # Every Sunday at 14:00 UTC (9:00 AM EST / 10:00 AM EDT)
   workflow_dispatch:        # Lets you run it manually anytime
 
 permissions:
-  contents: write           # Needed to save seen.json back to the repo
+  contents: write
 
 jobs:
   run-tracker:
@@ -22,7 +22,8 @@ jobs:
 
       - name: Run trumpet checker
         env:
-          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: python check_trumpet.py
 
       - name: Save updated seen.json
