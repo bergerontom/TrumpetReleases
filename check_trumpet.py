@@ -14,6 +14,18 @@ DISCOGS_TOKEN = os.environ.get("DISCOGS_TOKEN", "")
 SEEN_FILE = "seen.json"
 
 TARGET_INSTRUMENTS = ("trumpet", "flugelhorn", "cornet", "piccolo trumpet")
+REISSUE_TERMS = (
+    "reissue",
+    "repress",
+    "remastered",
+    "remaster",
+    "compilation",
+    "anthology",
+    "greatest hits",
+    "box set",
+    "deluxe edition",
+    "anniversary edition",
+)
 
 MB_HEADERS = {
     "User-Agent": f"TrumpetReleaseTracker/1.0 ( {GMAIL_ADDRESS} )"
@@ -24,7 +36,6 @@ DISCOGS_HEADERS = {
     "Authorization": f"Discogs token={DISCOGS_TOKEN}",
 }
 
-# Discogs (genre, style) buckets — empty string "" means any style inside that genre
 DISCOGS_TARGETS = [
     ("Jazz", "Post Bop"),
     ("Jazz", "Hard Bop"),
@@ -41,8 +52,6 @@ DISCOGS_TARGETS = [
     ("Stage & Screen", "Soundtrack"),
     ("Stage & Screen", "Score"),
     ("Funk / Soul", "Funk"),
-    # Optional: uncomment the line below if you want Mariachi/Banda
-    # ("Latin", "Mariachi"),
 ]
 
 if os.path.exists(SEEN_FILE):
@@ -51,9 +60,12 @@ if os.path.exists(SEEN_FILE):
 else:
   seen = set()
 
-cutoff_dt = datetime.now(timezone.utc) - timedelta(days=60)
+now_utc = datetime.now(timezone.utc)
+cutoff_dt = now_utc - timedelta(days=90)
 cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
-current_year = datetime.now(timezone.utc).year
+current_year = now_utc.year
+# Allow albums from current year or previous year if still within early window
+min_original_year = cutoff_dt.year
 
 
 def fetch_json(url, headers, retries=5):
@@ -88,14 +100,40 @@ def send_email(subject, body):
     smtp.send_message(msg)
 
 
+def is_discogs_reissue(detail):
+  # 1. Check format descriptions (e.g., Reissue, Repress, Remastered, Compilation)
+  for fmt in detail.get("formats", []):
+    for desc in fmt.get("descriptions", []):
+      if any(term in desc.lower() for term in REISSUE_TERMS):
+        return True
+
+  # 2. Check release notes or title for obvious reissue/remaster phrasing
+  title = detail.get("title", "").lower()
+  if any(term in title for term in REISSUE_TERMS):
+    return True
+
+  # 3. Check Master Release original year (catches old albums reissued without tags)
+  master_url = detail.get("master_url")
+  if master_url:
+    time.sleep(1.1)
+    master = fetch_json(master_url, DISCOGS_HEADERS)
+    if master:
+      orig_year = master.get("year")
+      if orig_year and int(orig_year) < min_original_year:
+        return True
+
+  return False
+
+
 new_matches = []
 
 # ==========================================
-# 1. CHECK DISCOGS (BY TARGET GENRE/STYLE)
+# 1. CHECK DISCOGS (ALL FORMATS, NO REISSUES)
 # ==========================================
 if DISCOGS_TOKEN:
-  print("Checking Discogs across target genres...")
+  print("Checking Discogs (new music only, skipping reissues)...")
   checked_dg = 0
+  skipped_reissues = 0
 
   for genre, style in DISCOGS_TARGETS:
     params = {
@@ -104,7 +142,7 @@ if DISCOGS_TOKEN:
         "genre": genre,
         "sort": "date_added",
         "sort_order": "desc",
-        "per_page": "20",  # Up to 20 newest per bucket (~300 max per run)
+        "per_page": "20",
     }
     if style:
       params["style"] = style
@@ -128,7 +166,13 @@ if DISCOGS_TOKEN:
       if seen_key in seen:
         continue
 
-      # Discogs allows ~60 requests/min with a token (~1.1s spacing)
+      # Quick pre-filter on search result format list before fetching full details
+      search_formats = " ".join(item.get("format", [])).lower()
+      if any(term in search_formats for term in REISSUE_TERMS):
+        seen.add(seen_key)
+        skipped_reissues += 1
+        continue
+
       time.sleep(1.1)
       detail_url = f"https://api.discogs.com/releases/{dg_id}"
       detail = fetch_json(detail_url, DISCOGS_HEADERS)
@@ -136,6 +180,12 @@ if DISCOGS_TOKEN:
         continue
 
       checked_dg += 1
+
+      if is_discogs_reissue(detail):
+        seen.add(seen_key)
+        skipped_reissues += 1
+        continue
+
       found_credits = set()
 
       def check_discogs_artists(artists_list):
@@ -165,14 +215,17 @@ if DISCOGS_TOKEN:
 
       seen.add(seen_key)
 
-  print(f"Checked {checked_dg} new Discogs releases.")
+  print(
+      f"Checked {checked_dg} Discogs releases (skipped {skipped_reissues}"
+      " reissues/compilations)."
+  )
 else:
   print("DISCOGS_TOKEN not set; skipping Discogs.")
 
 # ==========================================
-# 2. CHECK MUSICBRAINZ (TAGGED RELEASES)
+# 2. CHECK MUSICBRAINZ (ORIGINAL RELEASES ONLY)
 # ==========================================
-print("Checking MusicBrainz...")
+print("Checking MusicBrainz (original releases only)...")
 mb_raw_query = (
     f"date:[{cutoff_date} TO *] AND "
     "(tag:jazz OR tag:classical OR tag:funk OR tag:brass OR tag:soundtrack)"
@@ -185,16 +238,50 @@ mb_data = fetch_json(mb_search_url, MB_HEADERS)
 
 if mb_data:
   checked_mb = 0
+  skipped_mb_reissues = 0
   for rel in mb_data.get("releases", []):
     seen_key = f"mb:{rel['id']}"
     if seen_key in seen:
       continue
 
+    # Skip if the album's original release group date is older than our window
+    rg = rel.get("release-group", {})
+    sec_types = [t.lower() for t in rg.get("secondary-types", [])]
+    if "compilation" in sec_types:
+      seen.add(seen_key)
+      skipped_mb_reissues += 1
+      continue
+
+    first_date = rg.get("first-release-date", "")
+    if first_date and len(first_date) >= 4:
+      try:
+        if int(first_date[:4]) < min_original_year:
+          seen.add(seen_key)
+          skipped_mb_reissues += 1
+          continue
+      except ValueError:
+        pass
+
     time.sleep(2.0)
-    detail_url = f"https://musicbrainz.org/ws/2/release/{rel['id']}?inc=recordings+artist-rels&fmt=json"
+    detail_url = (
+        f"https://musicbrainz.org/ws/2/release/{rel['id']}"
+        "?inc=recordings+artist-rels+release-groups&fmt=json"
+    )
     detail = fetch_json(detail_url, MB_HEADERS)
     if not detail:
       continue
+
+    # Double-check first-release-date from full detail payload
+    detail_rg = detail.get("release-group", {})
+    detail_first = detail_rg.get("first-release-date", "")
+    if detail_first and len(detail_first) >= 4:
+      try:
+        if int(detail_first[:4]) < min_original_year:
+          seen.add(seen_key)
+          skipped_mb_reissues += 1
+          continue
+      except ValueError:
+        pass
 
     checked_mb += 1
     found_credits = set()
@@ -233,7 +320,10 @@ if mb_data:
       )
 
     seen.add(seen_key)
-  print(f"Checked {checked_mb} new MusicBrainz releases.")
+  print(
+      f"Checked {checked_mb} MusicBrainz releases (skipped"
+      f" {skipped_mb_reissues} reissues/compilations)."
+  )
 else:
   print("Skipping MusicBrainz this run (unavailable/rate-limited).")
 
@@ -243,8 +333,8 @@ else:
 if new_matches:
   subject = f"Trumpet Release Digest ({len(new_matches)} new release(s))"
   body = (
-      "Here are the newly credited releases featuring trumpet, flugelhorn,"
-      " cornet, or piccolo trumpet:\n\n"
+      "Here are the newly released albums (reissues filtered out) featuring"
+      " trumpet, flugelhorn, cornet, or piccolo trumpet:\n\n"
       + "\n\n---\n\n".join(new_matches)
   )
   send_email(subject, body)
