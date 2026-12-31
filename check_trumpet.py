@@ -10,14 +10,19 @@ import urllib.request
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
+DISCOGS_TOKEN = os.environ.get("DISCOGS_TOKEN", "")
 SEEN_FILE = "seen.json"
 
-# Include your email in User-Agent as MusicBrainz recommends
-HEADERS = {
+TARGET_INSTRUMENTS = ("trumpet", "flugelhorn", "cornet", "piccolo trumpet")
+
+MB_HEADERS = {
     "User-Agent": f"TrumpetReleaseTracker/1.0 ( {GMAIL_ADDRESS} )"
 }
 
-TARGET_INSTRUMENTS = ("trumpet", "flugelhorn", "cornet", "piccolo trumpet")
+DISCOGS_HEADERS = {
+    "User-Agent": f"TrumpetReleaseTracker/1.0 ({GMAIL_ADDRESS})",
+    "Authorization": f"Discogs token={DISCOGS_TOKEN}",
+}
 
 if os.path.exists(SEEN_FILE):
   with open(SEEN_FILE, "r") as f:
@@ -25,13 +30,13 @@ if os.path.exists(SEEN_FILE):
 else:
   seen = set()
 
-cutoff_date = (datetime.now(timezone.utc) - timedelta(days=45)).strftime(
-    "%Y-%m-%d"
-)
+cutoff_dt = datetime.now(timezone.utc) - timedelta(days=45)
+cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
+current_year = datetime.now(timezone.utc).year
 
 
-def fetch_json(url, retries=5):
-  req = urllib.request.Request(url, headers=HEADERS)
+def fetch_json(url, headers, retries=5):
+  req = urllib.request.Request(url, headers=headers)
   for attempt in range(retries):
     try:
       with urllib.request.urlopen(req, timeout=25) as resp:
@@ -39,10 +44,10 @@ def fetch_json(url, retries=5):
     except urllib.error.HTTPError as e:
       if e.code in (429, 503) and attempt < retries - 1:
         wait = 5 * (attempt + 1)
-        print(f"MusicBrainz busy (HTTP {e.code}), retrying in {wait}s...")
+        print(f"API busy (HTTP {e.code}), retrying in {wait}s...")
         time.sleep(wait)
       else:
-        print(f"Request failed permanently (HTTP {e.code}) for {url}")
+        print(f"Request failed (HTTP {e.code}) for {url}")
         return None
     except Exception as e:
       print(f"Network error ({e}) for {url}")
@@ -62,78 +67,134 @@ def send_email(subject, body):
     smtp.send_message(msg)
 
 
-# 1. Search MusicBrainz for recent releases
-query = urllib.parse.quote(f"date:[{cutoff_date} TO *]")
-search_url = (
-    f"https://musicbrainz.org/ws/2/release/?query={query}&limit=50&fmt=json"
-)
-data = fetch_json(search_url)
-
-if not data:
-  print(
-      "Could not reach MusicBrainz today (likely rate-limited on this IP)."
-      " Will try again next scheduled run."
-  )
-  raise SystemExit(0)
-
-releases = data.get("releases", [])
 new_matches = []
 
-for rel in releases:
-  mbid = rel["id"]
-  if mbid in seen:
-    continue
+# ==========================================
+# 1. CHECK MUSICBRAINZ
+# ==========================================
+print("Checking MusicBrainz...")
+mb_query = urllib.parse.quote(f"date:[{cutoff_date} TO *]")
+mb_search_url = (
+    f"https://musicbrainz.org/ws/2/release/?query={mb_query}&limit=50&fmt=json"
+)
+mb_data = fetch_json(mb_search_url, MB_HEADERS)
 
-  # Be extra polite to MusicBrainz servers
-  time.sleep(2.0)
+if mb_data:
+  for rel in mb_data.get("releases", []):
+    seen_key = f"mb:{rel['id']}"
+    if seen_key in seen:
+      continue
 
-  # 2. Fetch full recording & musician credits for this release
-  detail_url = f"https://musicbrainz.org/ws/2/release/{mbid}?inc=recordings+artist-rels&fmt=json"
-  detail = fetch_json(detail_url)
-  if not detail:
-    continue
+    time.sleep(2.0)
+    detail_url = f"https://musicbrainz.org/ws/2/release/{rel['id']}?inc=recordings+artist-rels&fmt=json"
+    detail = fetch_json(detail_url, MB_HEADERS)
+    if not detail:
+      continue
 
-  # 3. Check release-level and track-level credits for target brass instruments
-  found_credits = set()
+    found_credits = set()
 
-  def check_relations(relations):
-    for rel_item in relations:
-      if rel_item.get("type") == "instrument":
-        attrs = rel_item.get("attributes", [])
-        if any(
-            target in attr.lower()
-            for attr in attrs
-            for target in TARGET_INSTRUMENTS
-        ):
-          artist = rel_item.get("artist", {}).get("name")
-          inst = ", ".join(attrs)
-          if artist:
-            found_credits.add(f"{artist} ({inst})")
+    def check_mb_relations(relations):
+      for rel_item in relations:
+        if rel_item.get("type") == "instrument":
+          attrs = rel_item.get("attributes", [])
+          if any(
+              target in attr.lower()
+              for attr in attrs
+              for target in TARGET_INSTRUMENTS
+          ):
+            artist = rel_item.get("artist", {}).get("name")
+            inst = ", ".join(attrs)
+            if artist:
+              found_credits.add(f"{artist} ({inst})")
 
-  check_relations(detail.get("relations", []))
-  for medium in detail.get("media", []):
-    for track in medium.get("tracks", []):
-      recording = track.get("recording", {})
-      check_relations(recording.get("relations", []))
+    check_mb_relations(detail.get("relations", []))
+    for medium in detail.get("media", []):
+      for track in medium.get("tracks", []):
+        check_mb_relations(track.get("recording", {}).get("relations", []))
 
-  if found_credits:
-    title = rel.get("title", "Unknown Title")
-    artist_credit = ", ".join(
-        ac.get("name", "") for ac in rel.get("artist-credit", [])
-    )
-    release_date = rel.get("date", "Unknown date")
-    players = ", ".join(sorted(found_credits))
-    link = f"https://musicbrainz.org/release/{mbid}"
+    if found_credits:
+      title = rel.get("title", "Unknown Title")
+      artist_credit = ", ".join(
+          ac.get("name", "") for ac in rel.get("artist-credit", [])
+      )
+      release_date = rel.get("date", "Unknown date")
+      players = ", ".join(sorted(found_credits))
+      link = f"https://musicbrainz.org/release/{rel['id']}"
+      new_matches.append(
+          f"[MusicBrainz] {artist_credit} — {title} ({release_date})\n"
+          f"Credits: {players}\n"
+          f"{link}"
+      )
 
-    new_matches.append(
-        f"{artist_credit} — {title} ({release_date})\n"
-        f"Credits: {players}\n"
-        f"{link}"
-    )
+    seen.add(seen_key)
+else:
+  print("Skipping MusicBrainz this run (unavailable/rate-limited).")
 
-  seen.add(mbid)
+# ==========================================
+# 2. CHECK DISCOGS
+# ==========================================
+if DISCOGS_TOKEN:
+  print("Checking Discogs...")
+  # Search recent releases from the current year (sorted newest first)
+  discogs_search_url = (
+      "https://api.discogs.com/database/search"
+      f"?type=release&year={current_year}&sort=date_added&sort_order=desc&per_page=50"
+  )
+  dg_data = fetch_json(discogs_search_url, DISCOGS_HEADERS)
 
-# 4. Send one digest email if anything was found
+  if dg_data:
+    for item in dg_data.get("results", []):
+      dg_id = item.get("id")
+      if not dg_id:
+        continue
+      seen_key = f"dg:{dg_id}"
+      if seen_key in seen:
+        continue
+
+      # Discogs allows ~60 requests/min with a token (~1.1s spacing)
+      time.sleep(1.1)
+      detail_url = f"https://api.discogs.com/releases/{dg_id}"
+      detail = fetch_json(detail_url, DISCOGS_HEADERS)
+      if not detail:
+        continue
+
+      found_credits = set()
+
+      def check_discogs_artists(artists_list):
+        for person in artists_list:
+          role = person.get("role", "").lower()
+          if any(target in role for target in TARGET_INSTRUMENTS):
+            name = person.get("name", "Unknown Artist")
+            found_credits.add(f"{name} ({person.get('role', '')})")
+
+      # Check album-level and track-level credits (extraartists)
+      check_discogs_artists(detail.get("extraartists", []))
+      for track in detail.get("tracklist", []):
+        check_discogs_artists(track.get("extraartists", []))
+
+      if found_credits:
+        title = detail.get("title", "Unknown Title")
+        artists = ", ".join(
+            a.get("name", "") for a in detail.get("artists", [])
+        )
+        release_date = detail.get("released", str(current_year))
+        players = ", ".join(sorted(found_credits))
+        link = detail.get("uri", f"https://www.discogs.com/release/{dg_id}")
+        new_matches.append(
+            f"[Discogs] {artists} — {title} ({release_date})\n"
+            f"Credits: {players}\n"
+            f"{link}"
+        )
+
+      seen.add(seen_key)
+  else:
+    print("Skipping Discogs this run (unavailable/rate-limited).")
+else:
+  print("DISCOGS_TOKEN not set; skipping Discogs.")
+
+# ==========================================
+# 3. SEND COMBINED SUNDAY DIGEST
+# ==========================================
 if new_matches:
   subject = (
       f"Weekly Trumpet Release Digest ({len(new_matches)} new release(s))"
@@ -151,4 +212,4 @@ else:
 with open(SEEN_FILE, "w") as f:
   json.dump(sorted(seen), f, indent=2)
 
-print(f"Done. Checked {len(releases)} releases.")
+print("Done.")
