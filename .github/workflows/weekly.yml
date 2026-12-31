@@ -2,11 +2,11 @@ name: Check New Trumpet Releases
 
 on:
   schedule:
-    - cron: '0 14 * * 0'   # Every Sunday at 14:00 UTC (9:00 AM EST / 10:00 AM EDT)
+    - cron: '0 14 * * *'   # Every day at 14:00 UTC (9:00 AM EST / 10:00 AM EDT)
   workflow_dispatch:        # Lets you run it manually anytime
 
 permissions:
-  contents: write
+  contents: write           # Needed to save seen.json back to the repo
 
 jobs:
   run-tracker:
