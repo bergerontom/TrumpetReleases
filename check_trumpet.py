@@ -4,31 +4,27 @@ import json
 import os
 import smtplib
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-import urllib.error
 
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
 GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
 SEEN_FILE = "seen.json"
 
+# Include your email in User-Agent as MusicBrainz recommends
 HEADERS = {
-    "User-Agent": (
-        "TrumpetReleaseTracker/1.0"
-        " (https://github.com/bergerontom/trumpet-tracker)"
-    )
+    "User-Agent": f"TrumpetReleaseTracker/1.0 ( {GMAIL_ADDRESS} )"
 }
 
 TARGET_INSTRUMENTS = ("trumpet", "flugelhorn", "cornet", "piccolo trumpet")
 
-# Load already-notified release IDs
 if os.path.exists(SEEN_FILE):
   with open(SEEN_FILE, "r") as f:
     seen = set(json.load(f))
 else:
   seen = set()
 
-# Look back 45 days to catch credits entered days/weeks after release
 cutoff_date = (datetime.now(timezone.utc) - timedelta(days=45)).strftime(
     "%Y-%m-%d"
 )
@@ -38,15 +34,20 @@ def fetch_json(url, retries=5):
   req = urllib.request.Request(url, headers=HEADERS)
   for attempt in range(retries):
     try:
-      with urllib.request.urlopen(req, timeout=20) as resp:
+      with urllib.request.urlopen(req, timeout=25) as resp:
         return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
       if e.code in (429, 503) and attempt < retries - 1:
-        wait = 3 * (attempt + 1)
+        wait = 5 * (attempt + 1)
         print(f"MusicBrainz busy (HTTP {e.code}), retrying in {wait}s...")
         time.sleep(wait)
       else:
-        raise
+        print(f"Request failed permanently (HTTP {e.code}) for {url}")
+        return None
+    except Exception as e:
+      print(f"Network error ({e}) for {url}")
+      return None
+  return None
 
 
 def send_email(subject, body):
@@ -61,28 +62,35 @@ def send_email(subject, body):
     smtp.send_message(msg)
 
 
-# 1. Search MusicBrainz for recent releases (grabbing up to 100 releases)
+# 1. Search MusicBrainz for recent releases
 query = urllib.parse.quote(f"date:[{cutoff_date} TO *]")
 search_url = (
-    f"https://musicbrainz.org/ws/2/release/?query={query}&limit=100&fmt=json"
+    f"https://musicbrainz.org/ws/2/release/?query={query}&limit=50&fmt=json"
 )
-releases = fetch_json(search_url).get("releases", [])
+data = fetch_json(search_url)
 
+if not data:
+  print(
+      "Could not reach MusicBrainz today (likely rate-limited on this IP)."
+      " Will try again next scheduled run."
+  )
+  raise SystemExit(0)
+
+releases = data.get("releases", [])
 new_matches = []
+
 for rel in releases:
   mbid = rel["id"]
   if mbid in seen:
     continue
 
-  # Respect MusicBrainz 1 request/second rate limit
-  time.sleep(1.1)
+  # Be extra polite to MusicBrainz servers
+  time.sleep(2.0)
 
   # 2. Fetch full recording & musician credits for this release
   detail_url = f"https://musicbrainz.org/ws/2/release/{mbid}?inc=recordings+artist-rels&fmt=json"
-  try:
-    detail = fetch_json(detail_url)
-  except Exception as e:
-    print(f"Skipping {mbid}: {e}")
+  detail = fetch_json(detail_url)
+  if not detail:
     continue
 
   # 3. Check release-level and track-level credits for target brass instruments
@@ -136,10 +144,11 @@ if new_matches:
       + "\n\n---\n\n".join(new_matches)
   )
   send_email(subject, body)
+  print(f"Email sent with {len(new_matches)} new release(s).")
 else:
-  print("No new matches found this week; skipping email.")
+  print("No new matches found this run; skipping email.")
 
 with open(SEEN_FILE, "w") as f:
   json.dump(sorted(seen), f, indent=2)
 
-print(f"Done. Found {len(new_matches)} new release(s).")
+print(f"Done. Checked {len(releases)} releases.")
