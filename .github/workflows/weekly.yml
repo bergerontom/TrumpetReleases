@@ -24,6 +24,7 @@ jobs:
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          DISCOGS_TOKEN: ${{ secrets.DISCOGS_TOKEN }}
         run: python check_trumpet.py
 
       - name: Save updated seen.json
