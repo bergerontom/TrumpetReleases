@@ -33,10 +33,19 @@ cutoff_date = (datetime.now(timezone.utc) - timedelta(days=45)).strftime(
 )
 
 
-def fetch_json(url):
+def fetch_json(url, retries=5):
   req = urllib.request.Request(url, headers=HEADERS)
-  with urllib.request.urlopen(req, timeout=20) as resp:
-    return json.loads(resp.read().decode("utf-8"))
+  for attempt in range(retries):
+    try:
+      with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+      if e.code in (429, 503) and attempt < retries - 1:
+        wait = 3 * (attempt + 1)
+        print(f"MusicBrainz busy (HTTP {e.code}), retrying in {wait}s...")
+        time.sleep(wait)
+      else:
+        raise
 
 
 def send_email(subject, body):
