@@ -24,13 +24,34 @@ DISCOGS_HEADERS = {
     "Authorization": f"Discogs token={DISCOGS_TOKEN}",
 }
 
+# Discogs (genre, style) buckets — empty string "" means any style inside that genre
+DISCOGS_TARGETS = [
+    ("Jazz", "Post Bop"),
+    ("Jazz", "Hard Bop"),
+    ("Jazz", "Big Band"),
+    ("Jazz", "Latin Jazz"),
+    ("Jazz", "Free Improvisation"),
+    ("Jazz", "Contemporary Jazz"),
+    ("Latin", "Salsa"),
+    ("Latin", "Bossa Nova"),
+    ("Classical", "Contemporary"),
+    ("Classical", "Modern"),
+    ("Classical", "Chamber Music"),
+    ("Brass & Military", "Brass Band"),
+    ("Stage & Screen", "Soundtrack"),
+    ("Stage & Screen", "Score"),
+    ("Funk / Soul", "Funk"),
+    # Optional: uncomment the line below if you want Mariachi/Banda
+    # ("Latin", "Mariachi"),
+]
+
 if os.path.exists(SEEN_FILE):
   with open(SEEN_FILE, "r") as f:
     seen = set(json.load(f))
 else:
   seen = set()
 
-cutoff_dt = datetime.now(timezone.utc) - timedelta(days=45)
+cutoff_dt = datetime.now(timezone.utc) - timedelta(days=60)
 cutoff_date = cutoff_dt.strftime("%Y-%m-%d")
 current_year = datetime.now(timezone.utc).year
 
@@ -70,16 +91,100 @@ def send_email(subject, body):
 new_matches = []
 
 # ==========================================
-# 1. CHECK MUSICBRAINZ
+# 1. CHECK DISCOGS (BY TARGET GENRE/STYLE)
+# ==========================================
+if DISCOGS_TOKEN:
+  print("Checking Discogs across target genres...")
+  checked_dg = 0
+
+  for genre, style in DISCOGS_TARGETS:
+    params = {
+        "type": "release",
+        "year": str(current_year),
+        "genre": genre,
+        "sort": "date_added",
+        "sort_order": "desc",
+        "per_page": "20",  # Up to 20 newest per bucket (~300 max per run)
+    }
+    if style:
+      params["style"] = style
+
+    search_url = (
+        "https://api.discogs.com/database/search?"
+        + urllib.parse.urlencode(params)
+    )
+    dg_data = fetch_json(search_url, DISCOGS_HEADERS)
+    if not dg_data:
+      continue
+
+    label = f"{genre} / {style}" if style else genre
+    print(f"  Scanning Discogs: {label}")
+
+    for item in dg_data.get("results", []):
+      dg_id = item.get("id")
+      if not dg_id:
+        continue
+      seen_key = f"dg:{dg_id}"
+      if seen_key in seen:
+        continue
+
+      # Discogs allows ~60 requests/min with a token (~1.1s spacing)
+      time.sleep(1.1)
+      detail_url = f"https://api.discogs.com/releases/{dg_id}"
+      detail = fetch_json(detail_url, DISCOGS_HEADERS)
+      if not detail:
+        continue
+
+      checked_dg += 1
+      found_credits = set()
+
+      def check_discogs_artists(artists_list):
+        for person in artists_list:
+          role = person.get("role", "").lower()
+          if any(target in role for target in TARGET_INSTRUMENTS):
+            name = person.get("name", "Unknown Artist")
+            found_credits.add(f"{name} ({person.get('role', '')})")
+
+      check_discogs_artists(detail.get("extraartists", []))
+      for track in detail.get("tracklist", []):
+        check_discogs_artists(track.get("extraartists", []))
+
+      if found_credits:
+        title = detail.get("title", "Unknown Title")
+        artists = ", ".join(
+            a.get("name", "") for a in detail.get("artists", [])
+        )
+        release_date = detail.get("released", str(current_year))
+        players = ", ".join(sorted(found_credits))
+        link = detail.get("uri", f"https://www.discogs.com/release/{dg_id}")
+        new_matches.append(
+            f"[Discogs — {label}] {artists} — {title} ({release_date})\n"
+            f"Credits: {players}\n"
+            f"{link}"
+        )
+
+      seen.add(seen_key)
+
+  print(f"Checked {checked_dg} new Discogs releases.")
+else:
+  print("DISCOGS_TOKEN not set; skipping Discogs.")
+
+# ==========================================
+# 2. CHECK MUSICBRAINZ (TAGGED RELEASES)
 # ==========================================
 print("Checking MusicBrainz...")
-mb_query = urllib.parse.quote(f"date:[{cutoff_date} TO *]")
+mb_raw_query = (
+    f"date:[{cutoff_date} TO *] AND "
+    "(tag:jazz OR tag:classical OR tag:funk OR tag:brass OR tag:soundtrack)"
+)
+mb_query = urllib.parse.quote(mb_raw_query)
 mb_search_url = (
     f"https://musicbrainz.org/ws/2/release/?query={mb_query}&limit=50&fmt=json"
 )
 mb_data = fetch_json(mb_search_url, MB_HEADERS)
 
 if mb_data:
+  checked_mb = 0
   for rel in mb_data.get("releases", []):
     seen_key = f"mb:{rel['id']}"
     if seen_key in seen:
@@ -91,6 +196,7 @@ if mb_data:
     if not detail:
       continue
 
+    checked_mb += 1
     found_credits = set()
 
     def check_mb_relations(relations):
@@ -127,78 +233,15 @@ if mb_data:
       )
 
     seen.add(seen_key)
+  print(f"Checked {checked_mb} new MusicBrainz releases.")
 else:
   print("Skipping MusicBrainz this run (unavailable/rate-limited).")
 
 # ==========================================
-# 2. CHECK DISCOGS
-# ==========================================
-if DISCOGS_TOKEN:
-  print("Checking Discogs...")
-  # Search recent releases from the current year (sorted newest first)
-  discogs_search_url = (
-      "https://api.discogs.com/database/search"
-      f"?type=release&year={current_year}&sort=date_added&sort_order=desc&per_page=50"
-  )
-  dg_data = fetch_json(discogs_search_url, DISCOGS_HEADERS)
-
-  if dg_data:
-    for item in dg_data.get("results", []):
-      dg_id = item.get("id")
-      if not dg_id:
-        continue
-      seen_key = f"dg:{dg_id}"
-      if seen_key in seen:
-        continue
-
-      # Discogs allows ~60 requests/min with a token (~1.1s spacing)
-      time.sleep(1.1)
-      detail_url = f"https://api.discogs.com/releases/{dg_id}"
-      detail = fetch_json(detail_url, DISCOGS_HEADERS)
-      if not detail:
-        continue
-
-      found_credits = set()
-
-      def check_discogs_artists(artists_list):
-        for person in artists_list:
-          role = person.get("role", "").lower()
-          if any(target in role for target in TARGET_INSTRUMENTS):
-            name = person.get("name", "Unknown Artist")
-            found_credits.add(f"{name} ({person.get('role', '')})")
-
-      # Check album-level and track-level credits (extraartists)
-      check_discogs_artists(detail.get("extraartists", []))
-      for track in detail.get("tracklist", []):
-        check_discogs_artists(track.get("extraartists", []))
-
-      if found_credits:
-        title = detail.get("title", "Unknown Title")
-        artists = ", ".join(
-            a.get("name", "") for a in detail.get("artists", [])
-        )
-        release_date = detail.get("released", str(current_year))
-        players = ", ".join(sorted(found_credits))
-        link = detail.get("uri", f"https://www.discogs.com/release/{dg_id}")
-        new_matches.append(
-            f"[Discogs] {artists} — {title} ({release_date})\n"
-            f"Credits: {players}\n"
-            f"{link}"
-        )
-
-      seen.add(seen_key)
-  else:
-    print("Skipping Discogs this run (unavailable/rate-limited).")
-else:
-  print("DISCOGS_TOKEN not set; skipping Discogs.")
-
-# ==========================================
-# 3. SEND COMBINED SUNDAY DIGEST
+# 3. SEND DIGEST EMAIL
 # ==========================================
 if new_matches:
-  subject = (
-      f"Weekly Trumpet Release Digest ({len(new_matches)} new release(s))"
-  )
+  subject = f"Trumpet Release Digest ({len(new_matches)} new release(s))"
   body = (
       "Here are the newly credited releases featuring trumpet, flugelhorn,"
       " cornet, or piccolo trumpet:\n\n"
