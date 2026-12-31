@@ -1,15 +1,24 @@
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 import json
 import os
+import smtplib
 import time
 import urllib.parse
 import urllib.request
 
-WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"]
+GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
+GMAIL_APP_PASSWORD = os.environ["GMAIL_APP_PASSWORD"]
 SEEN_FILE = "seen.json"
+
 HEADERS = {
-    "User-Agent": "TrumpetReleaseTracker/1.0 (https://github.com/your-username/trumpet-tracker)"
+    "User-Agent": (
+        "TrumpetReleaseTracker/1.0"
+        " (https://github.com/bergerontom/trumpet-tracker)"
+    )
 }
+
+TARGET_INSTRUMENTS = ("trumpet", "flugelhorn", "cornet", "piccolo trumpet")
 
 # Load already-notified release IDs
 if os.path.exists(SEEN_FILE):
@@ -30,19 +39,23 @@ def fetch_json(url):
     return json.loads(resp.read().decode("utf-8"))
 
 
-def send_discord(msg):
-  data = json.dumps({"content": msg}).encode("utf-8")
-  req = urllib.request.Request(
-      WEBHOOK_URL,
-      data=data,
-      headers={"Content-Type": "application/json"},
-  )
-  urllib.request.urlopen(req, timeout=10)
+def send_email(subject, body):
+  msg = EmailMessage()
+  msg["Subject"] = subject
+  msg["From"] = GMAIL_ADDRESS
+  msg["To"] = GMAIL_ADDRESS
+  msg.set_content(body)
+
+  with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+    smtp.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+    smtp.send_message(msg)
 
 
-# 1. Search MusicBrainz for recent releases (default limit 25 per query)
+# 1. Search MusicBrainz for recent releases (grabbing up to 100 releases)
 query = urllib.parse.quote(f"date:[{cutoff_date} TO *]")
-search_url = f"https://musicbrainz.org/ws/2/release/?query={query}&fmt=json"
+search_url = (
+    f"https://musicbrainz.org/ws/2/release/?query={query}&limit=100&fmt=json"
+)
 releases = fetch_json(search_url).get("releases", [])
 
 new_matches = []
@@ -62,38 +75,61 @@ for rel in releases:
     print(f"Skipping {mbid}: {e}")
     continue
 
-  # 3. Check if any track has a credited trumpet player
-  trumpet_players = set()
-  for rel_item in detail.get("relations", []):
-    if rel_item.get("type") == "instrument" and any(
-        "trumpet" in attr.lower() for attr in rel_item.get("attributes", [])
-    ):
-      artist = rel_item.get("artist", {}).get("name")
-      if artist:
-        trumpet_players.add(artist)
+  # 3. Check release-level and track-level credits for target brass instruments
+  found_credits = set()
 
-  if trumpet_players:
+  def check_relations(relations):
+    for rel_item in relations:
+      if rel_item.get("type") == "instrument":
+        attrs = rel_item.get("attributes", [])
+        if any(
+            target in attr.lower()
+            for attr in attrs
+            for target in TARGET_INSTRUMENTS
+        ):
+          artist = rel_item.get("artist", {}).get("name")
+          inst = ", ".join(attrs)
+          if artist:
+            found_credits.add(f"{artist} ({inst})")
+
+  check_relations(detail.get("relations", []))
+  for medium in detail.get("media", []):
+    for track in medium.get("tracks", []):
+      recording = track.get("recording", {})
+      check_relations(recording.get("relations", []))
+
+  if found_credits:
     title = rel.get("title", "Unknown Title")
     artist_credit = ", ".join(
         ac.get("name", "") for ac in rel.get("artist-credit", [])
     )
     release_date = rel.get("date", "Unknown date")
-    players = ", ".join(sorted(trumpet_players))
+    players = ", ".join(sorted(found_credits))
     link = f"https://musicbrainz.org/release/{mbid}"
 
     new_matches.append(
-        f"🎺 **{artist_credit} — {title}** ({release_date})\n"
-        f"Trumpet: {players}\n{link}"
+        f"{artist_credit} — {title} ({release_date})\n"
+        f"Credits: {players}\n"
+        f"{link}"
     )
 
   seen.add(mbid)
 
-# 4. Send Discord alerts and save updated seen.json
-for alert in new_matches:
-  send_discord(alert)
-  time.sleep(0.5)
+# 4. Send one digest email if anything was found
+if new_matches:
+  subject = (
+      f"Weekly Trumpet Release Digest ({len(new_matches)} new release(s))"
+  )
+  body = (
+      "Here are the newly credited releases featuring trumpet, flugelhorn,"
+      " cornet, or piccolo trumpet:\n\n"
+      + "\n\n---\n\n".join(new_matches)
+  )
+  send_email(subject, body)
+else:
+  print("No new matches found this week; skipping email.")
 
 with open(SEEN_FILE, "w") as f:
   json.dump(sorted(seen), f, indent=2)
 
-print(f"Done. Found {len(new_matches)} new release(s) with trumpet credits.")
+print(f"Done. Found {len(new_matches)} new release(s).")
